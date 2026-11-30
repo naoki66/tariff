@@ -1,9 +1,9 @@
 name: Upstream Sync
 
-# 每天自动把上游 rdtscx/tariff 的 main 同步到当前 fork。
-# 无冲突：创建合并提交并推送。
-# 有冲突：输出冲突文件清单 + 差异日志，中止合并（不推送、不强推），
-#         本次运行标记为失败，方便在 Actions 页面直接看到并处理。
+# 每天自动把上游 rdtscx/tariff 的 main 同步到当前 fork（只写 fork，绝不写上游）。
+# 数据目录（data / gb/data / telecom/data / unicom/data）一律以上游 JSON 为准；
+# Action 脚本、通知设置保留 fork 自身版本，不被上游覆盖。
+# 无冲突：创建合并提交并推送；有冲突：输出冲突文件与差异日志，中止合并（不推送、不强推）。
 #
 # 注意：使用 GITHUB_TOKEN 推送不会触发其它 workflow，不会造成构建刷屏。
 
@@ -37,33 +37,59 @@ jobs:
           git remote add upstream https://github.com/rdtscx/tariff.git \
             || git remote set-url upstream https://github.com/rdtscx/tariff.git
 
-      - name: 对齐 data/hist（以上游 JSON 为准）
+      - name: 对齐数据目录（上游 JSON 为准，保留通知设置）
         run: |
           git fetch upstream main
-          # 上游已删除、fork 仍保留的历史分片：移除
-          git diff --name-only --diff-filter=D HEAD upstream/main -- data/hist > /tmp/hist_remove.txt
+          # 上游已删除、fork 仍保留的数据文件：移除
+          git diff --name-only --diff-filter=D HEAD upstream/main -- data gb/data telecom/data unicom/data > /tmp/data_remove.txt
           while IFS= read -r f; do
             [ -n "$f" ] && git rm -f -- "$f"
-          done < /tmp/hist_remove.txt
-          # 内容有差异或上游新增的文件：恢复为上游版本
-          git checkout upstream/main -- data/hist
-          if git diff --cached --quiet -- data/hist; then
-            echo "data/hist 已与上游一致，无需调整"
+          done < /tmp/data_remove.txt
+          # 所有数据文件内容、新增文件：以上游为准
+          git checkout upstream/main -- data gb/data telecom/data unicom/data
+          # 通知状态标记属于通知设置，不属于数据，保留 fork 版本
+          git checkout HEAD -- data/.notify_marks.json 2>/dev/null || true
+          if git diff --cached --quiet; then
+            echo "数据目录已与上游一致，无需调整"
           else
-            echo "删除上游不存在的分片 $(wc -l < /tmp/hist_remove.txt) 个，data/hist 已对齐上游"
-            git commit -m "chore: data/hist 对齐上游"
+            echo "删除上游不存在的数据文件 $(wc -l < /tmp/data_remove.txt) 个，其余数据已对齐上游"
+            git commit -m "chore: 数据目录对齐上游"
           fi
 
       - name: 拉取上游并合并
         id: merge
         run: |
+          # 这些路径属于 Action 脚本 / 通知设置，合并后强制保留 fork 自身版本
+          cat > /tmp/protected.txt <<'EOF'
+          .github/workflows
+          NOTIFY_SETUP.md
+          DINGTALK_SETUP.md
+          data/.notify_marks.json
+          scripts/notify.py
+          scripts/dingtalk_summary.py
+          pipelines/mobile/notifier.py
+          .env.example
+          EOF
+
+          BASE=$(git rev-parse HEAD)
           echo "fork HEAD    : $(git rev-parse --short HEAD)"
           echo "upstream HEAD: $(git rev-parse --short upstream/main)"
           echo "上游领先提交数: $(git rev-list --count HEAD..upstream/main)"
           echo "fork 独有提交数: $(git rev-list --count upstream/main..HEAD)"
           BEFORE=$(git rev-parse HEAD)
 
-          if git merge --no-edit --no-ff -m "chore: sync upstream $(date -u +%Y-%m-%d)" upstream/main; then
+          # -X ours：非数据文件冲突时保留 fork 版本（随后再精确还原保护路径）
+          if git merge --no-edit --no-ff -X ours -m "chore: sync upstream $(date -u +%Y-%m-%d)" upstream/main; then
+            while IFS= read -r p; do
+              [ -n "$p" ] || continue
+              git diff --name-only --diff-filter=A "$BASE" HEAD -- "$p" | while IFS= read -r f; do
+                [ -n "$f" ] && git rm -f -- "$f"
+              done
+              git checkout "$BASE" -- "$p" 2>/dev/null || true
+            done < /tmp/protected.txt
+            if ! git diff --cached --quiet; then
+              git commit --amend --no-edit
+            fi
             echo "merge_result=success" >> "$GITHUB_OUTPUT"
             AFTER=$(git rev-parse HEAD)
             if [ "$BEFORE" != "$AFTER" ]; then
@@ -126,7 +152,7 @@ jobs:
         if: always()
         run: |
           {
-            echo "## 上游同步（rdtscx/tariff → 本仓库）"
+            echo "## 上游同步（数据追随上游，脚本/通知设置保留 fork 版本）"
             echo "- 合并结果: ${{ steps.merge.outputs.merge_result || '未执行' }}"
             echo "- 本次运行: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
             if [ -f conflict-files.txt ]; then
