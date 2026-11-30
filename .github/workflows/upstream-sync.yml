@@ -37,10 +37,26 @@ jobs:
           git remote add upstream https://github.com/rdtscx/tariff.git \
             || git remote set-url upstream https://github.com/rdtscx/tariff.git
 
+      - name: 对齐 data/hist（以上游 JSON 为准）
+        run: |
+          git fetch upstream main
+          # 上游已删除、fork 仍保留的历史分片：移除
+          git diff --name-only --diff-filter=D HEAD upstream/main -- data/hist > /tmp/hist_remove.txt
+          while IFS= read -r f; do
+            [ -n "$f" ] && git rm -f -- "$f"
+          done < /tmp/hist_remove.txt
+          # 内容有差异或上游新增的文件：恢复为上游版本
+          git checkout upstream/main -- data/hist
+          if git diff --cached --quiet -- data/hist; then
+            echo "data/hist 已与上游一致，无需调整"
+          else
+            echo "删除上游不存在的分片 $(wc -l < /tmp/hist_remove.txt) 个，data/hist 已对齐上游"
+            git commit -m "chore: data/hist 对齐上游"
+          fi
+
       - name: 拉取上游并合并
         id: merge
         run: |
-          git fetch upstream main
           echo "fork HEAD    : $(git rev-parse --short HEAD)"
           echo "upstream HEAD: $(git rev-parse --short upstream/main)"
           echo "上游领先提交数: $(git rev-list --count HEAD..upstream/main)"
