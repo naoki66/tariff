@@ -1,0 +1,121 @@
+name: Upstream Sync
+
+# 每天自动把上游 rdtscx/tariff 的 main 同步到当前 fork。
+# 无冲突：创建合并提交并推送。
+# 有冲突：输出冲突文件清单 + 差异日志，中止合并（不推送、不强推），
+#         本次运行标记为失败，方便在 Actions 页面直接看到并处理。
+#
+# 注意：使用 GITHUB_TOKEN 推送不会触发其它 workflow，不会造成构建刷屏。
+
+on:
+  schedule:
+    - cron: "0 16 * * *" # UTC 16:00 = 北京时间次日 00:00
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: 配置 git 与上游远端
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/rdtscx/tariff.git \
+            || git remote set-url upstream https://github.com/rdtscx/tariff.git
+
+      - name: 拉取上游并合并
+        id: merge
+        run: |
+          git fetch upstream main
+          echo "fork HEAD    : $(git rev-parse --short HEAD)"
+          echo "upstream HEAD: $(git rev-parse --short upstream/main)"
+          echo "上游领先提交数: $(git rev-list --count HEAD..upstream/main)"
+          echo "fork 独有提交数: $(git rev-list --count upstream/main..HEAD)"
+          BEFORE=$(git rev-parse HEAD)
+
+          if git merge --no-edit --no-ff -m "chore: sync upstream $(date -u +%Y-%m-%d)" upstream/main; then
+            echo "merge_result=success" >> "$GITHUB_OUTPUT"
+            AFTER=$(git rev-parse HEAD)
+            if [ "$BEFORE" != "$AFTER" ]; then
+              echo "changed=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "changed=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "merge_result=conflict" >> "$GITHUB_OUTPUT"
+            git diff --name-only --diff-filter=U > conflict-files.txt
+            {
+              echo "==== 冲突文件 ===="
+              cat conflict-files.txt
+              echo
+              echo "==== git status ===="
+              git status
+              echo
+              echo "==== 冲突差异（最多 1000 行）===="
+              git diff | head -1000
+            } | tee conflict.log
+            # 保持仓库干净：本次不推送，等待人工处理
+            git merge --abort || git reset --hard HEAD
+            exit 1
+          fi
+
+      - name: 推送同步结果
+        if: steps.merge.outputs.merge_result == 'success' && steps.merge.outputs.changed == 'true'
+        run: |
+          # 其它 workflow 可能同时在提交数据，推送被拒时重取 origin/main 再试
+          for i in 1 2 3; do
+            if git push origin HEAD:main; then
+              echo "同步推送成功"
+              exit 0
+            fi
+            echo "推送失败（第 $i 次），尝试合并 origin/main 后重试"
+            git fetch origin main
+            if ! git merge --no-edit origin/main; then
+              echo "==== 与 origin/main 合并冲突 ====" | tee conflict.log
+              git diff --name-only --diff-filter=U | tee -a conflict.log
+              git diff | head -1000 >> conflict.log
+              cat conflict.log
+              git merge --abort || git reset --hard HEAD
+              exit 1
+            fi
+          done
+          echo "推送三次均失败"
+          exit 1
+
+      - name: 上传冲突日志
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: upstream-sync-conflict-${{ github.run_id }}
+          path: |
+            conflict.log
+            conflict-files.txt
+          if-no-files-found: ignore
+
+      - name: 写入运行摘要
+        if: always()
+        run: |
+          {
+            echo "## 上游同步（rdtscx/tariff → 本仓库）"
+            echo "- 合并结果: ${{ steps.merge.outputs.merge_result || '未执行' }}"
+            echo "- 本次运行: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            if [ -f conflict-files.txt ]; then
+              echo "- 冲突文件（共 $(wc -l < conflict-files.txt) 个）:"
+              sed 's/^/  - /' conflict-files.txt | head -50
+              echo "- 完整差异见本次运行的 Logs / Artifacts"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
